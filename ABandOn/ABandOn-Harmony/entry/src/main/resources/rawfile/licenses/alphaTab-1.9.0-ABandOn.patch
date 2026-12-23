@@ -1,0 +1,179 @@
+diff --git a/packages/alphatab/src/platform/javascript/AudioElementBackingTrackSynthOutput.ts b/packages/alphatab/src/platform/javascript/AudioElementBackingTrackSynthOutput.ts
+index 5c54e85..bddf758 100644
+--- a/packages/alphatab/src/platform/javascript/AudioElementBackingTrackSynthOutput.ts
++++ b/packages/alphatab/src/platform/javascript/AudioElementBackingTrackSynthOutput.ts
+@@ -46,6 +46,58 @@ export class AudioElementBackingTrackSynthOutput implements IAudioElementBacking
+ 
+     public audioElement!: HTMLAudioElement;
+     private _updateInterval: number = 0;
++    private _countInContext: AudioContext | null = null;
++    private _countInNodes: OscillatorNode[] = [];
++
++    public playCountIn({ beats, secondsPerBeat }: { beats: number; secondsPerBeat: number }, volume: number): void {
++        if (!(beats > 0 && Number.isFinite(secondsPerBeat) && secondsPerBeat > 0)) {
++            this.play();
++            return;
++        }
++        const nodes: OscillatorNode[] = [];
++        this._countInNodes = nodes;
++        const fallBackToPlayback = () => {
++            if (this._countInNodes !== nodes) return;
++            this._cancelCountIn();
++            this.play();
++        };
++        try {
++            const context = this._countInContext ??= WebAudioHelper.createAudioContext();
++            context.resume().catch(fallBackToPlayback);
++            const start = context.currentTime + 0.02;
++            for (let beat = 0; beat < beats; beat++) {
++                const time = start + beat * secondsPerBeat;
++                const oscillator = context.createOscillator();
++                const gain = context.createGain();
++                oscillator.frequency.value = beat === 0 ? 1320 : 880;
++                (gain as GainNode & { __abandonCountInClick?: boolean }).__abandonCountInClick = true;
++                gain.gain.setValueAtTime(0, time);
++                gain.gain.linearRampToValueAtTime(0.25 * Math.min(1, volume * this.masterVolume), time + Math.min(0.002, secondsPerBeat / 2));
++                gain.gain.linearRampToValueAtTime(0, time + Math.min(0.06, secondsPerBeat));
++                oscillator.connect(gain);
++                gain.connect(context.destination);
++                oscillator.onended = () => {
++                    oscillator.disconnect();
++                    gain.disconnect();
++                    if (beat === beats - 1 && this._countInNodes === nodes) {
++                        this._countInNodes = [];
++                        this.play();
++                    }
++                };
++                oscillator.start(time);
++                nodes.push(oscillator);
++                oscillator.stop(time + secondsPerBeat);
++            }
++        } catch (error) {
++            Logger.warning("BackingTrack", "Could not play the count-in", error);
++            fallBackToPlayback();
++        }
++    }
++    private _cancelCountIn(): void {
++        const nodes = this._countInNodes;
++        this._countInNodes = [];
++        for (const oscillator of nodes) oscillator.stop();
++    }
+ 
+     public get backingTrackDuration(): number {
+         const duration = this.audioElement.duration ?? 0;
+@@ -100,6 +152,7 @@ export class AudioElementBackingTrackSynthOutput implements IAudioElementBacking
+     }
+ 
+     private _updatePosition() {
++        if (this._countInNodes.length) return;
+         const timePos = this.audioElement.currentTime * 1000;
+         (this.timeUpdate as EventEmitterOfT<number>).trigger(timePos);
+     }
+@@ -118,13 +171,18 @@ export class AudioElementBackingTrackSynthOutput implements IAudioElementBacking
+         }, 50);
+     }
+     public destroy(): void {
++        this.pause();
++        this._countInContext?.close();
++        this._countInContext = null;
+         const audioElement = this.audioElement;
+         if (audioElement) {
++            URL.revokeObjectURL(audioElement.src);
+             document.body.removeChild(audioElement);
+         }
+     }
+ 
+     public pause(): void {
++        this._cancelCountIn();
+         this.audioElement.pause();
+         window.clearInterval(this._updateInterval);
+     }
+diff --git a/packages/alphatab/src/synth/AlphaSynth.ts b/packages/alphatab/src/synth/AlphaSynth.ts
+index 848ce1a..f4991e0 100644
+--- a/packages/alphatab/src/synth/AlphaSynth.ts
++++ b/packages/alphatab/src/synth/AlphaSynth.ts
+@@ -320,14 +320,22 @@ export class AlphaSynthBase implements IAlphaSynth {
+ 
+         this._playInternal();
+ 
+-        if (this._countInVolume > 0) {
++        if (this._countInVolume > 0 && this.supportsCountIn()) {
+             Logger.debug('AlphaSynth', 'Starting countin');
+             this.sequencer.startCountIn();
+             this.synthesizer.setupMetronomeChannel(this.sequencer.metronomeChannel, this._countInVolume);
+             this.updateTimePosition(0, true);
+         }
+ 
++        this.playOutput();
++        return true;
++    }
++
++    protected playOutput(): void {
+         this.output.play();
++    }
++
++    protected supportsCountIn(): boolean {
+         return true;
+     }
+ 
+diff --git a/packages/alphatab/src/synth/BackingTrackPlayer.ts b/packages/alphatab/src/synth/BackingTrackPlayer.ts
+index fb813fe..60a0b0d 100644
+--- a/packages/alphatab/src/synth/BackingTrackPlayer.ts
++++ b/packages/alphatab/src/synth/BackingTrackPlayer.ts
+@@ -43,6 +43,7 @@ export interface IBackingTrackSynthOutput extends ISynthOutput {
+      * @param backingTrack The backing track to load.
+      */
+     loadBackingTrack(backingTrack: BackingTrack): void;
++    playCountIn?(timing: { beats: number; secondsPerBeat: number }, volume: number): void;
+ }
+ 
+ /**
+@@ -163,6 +164,19 @@ export class BackingTrackPlayer extends AlphaSynthBase {
+         });
+     }
+ 
++    // The media clock must always advance the main MIDI timeline.
++    protected override supportsCountIn(): boolean {
++        return false;
++    }
++
++    protected override playOutput(): void {
++        if (this.countInVolume > 0 && this._backingTrackOutput.playCountIn) {
++            this._backingTrackOutput.playCountIn(this.sequencer.backingCountInTiming(this.tickPosition), this.countInVolume);
++        } else {
++            super.playOutput();
++        }
++    }
++
+     protected override updateMasterVolume(value: number): void {
+         super.updateMasterVolume(value);
+         this._backingTrackOutput.masterVolume = value;
+diff --git a/packages/alphatab/src/synth/MidiFileSequencer.ts b/packages/alphatab/src/synth/MidiFileSequencer.ts
+index d54da26..bf5d1bd 100644
+--- a/packages/alphatab/src/synth/MidiFileSequencer.ts
++++ b/packages/alphatab/src/synth/MidiFileSequencer.ts
+@@ -420,6 +420,24 @@ export class MidiFileSequencer {
+         return this._tickPositionToTimePositionWithSpeed(this._mainState, tickPosition, this.playbackSpeed);
+     }
+ 
++    public backingCountInTiming(position: number): { beats: number; secondsPerBeat: number } {
++        const midi = this._mainState;
++        const scoreTime = this.mainTickPositionToTimePosition(position) * this.playbackSpeed;
++        let tempo = 120;
++        for (const change of midi.tempoChanges) {
++            if (change.time > scoreTime) break;
++            tempo = change.bpm;
++        }
++        let click: MidiSequencerMetronomeClick | undefined;
++        for (const beat of midi.metronomeClicks) {
++            if (beat.time > scoreTime + 1) break;
++            click = beat;
++        }
++        const beats = click?.timeSignatureNumerator || midi.firstTimeSignatureNumerator || 4;
++        const ticksPerBeat = click?.durationInTicks || midi.division * 4 / (midi.firstTimeSignatureDenominator || 4);
++        return { beats, secondsPerBeat: 60 * ticksPerBeat / (tempo * midi.division * this.playbackSpeed) };
++    }
++
+     public mainUpdateSyncPoints(syncPoints: BackingTrackSyncPoint[]) {
+         const state = this._mainState;
+         syncPoints.sort((a, b) => a.synthTick - b.synthTick); // just in case

@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "ABandOn 主模块" },
+    { "name": "EntryAbility_desc", "value": "吉他谱阅读、播放、编辑与创作" },
+    { "name": "EntryAbility_label", "value": "ABandOn" },
+    { "name": "mic_reason", "value": "用于录制你的吉他演奏（声卡 / 麦克风输入）" }
+  ]
+}
